@@ -21,8 +21,7 @@ from agent.message_sanitization import close_interrupted_tool_sequence
 from agent.repetition_guard import is_repetition_dominated
 from agent.turn_api_call import stop_thinking_spinner
 from agent.turn_failure_copy import content_policy_copy, provider_label_for, site_copy, stamp_failure
-from agent.route_verdicts import count_failed_route_attempt
-from agent.turn_retry_state import RouteAttemptTally, TurnRetryState
+from agent.turn_retry_state import TurnRetryState
 from agent.usage_pricing import normalize_usage
 from hermes_constants import PARTIAL_STREAM_STUB_ID
 
@@ -40,8 +39,8 @@ _FIRST_TRUNCATED_FINAL = _TRUNCATED_FINAL
 # later request into the same overflow. End the turn via the recovery contract instead.
 _CONTEXT_OVERFLOW_PARTIAL_FINAL = (
     "The request no longer fits the model's context window, so the partial "
-    "response was not continued. Run /compress to shrink this session, or "
-    "/new to continue in a fresh one."
+    "response was not continued. Continue in a fresh session (/new; gateway "
+    "chats are reset automatically)."
 )
 
 def collapse_continuation_trail(
@@ -172,11 +171,12 @@ def normalize_response_for_agent(agent: Any, response: Any) -> Any:
 
 def partial_result(
     messages: list[dict[str, Any]], api_call_count: int, final_response: str,
-    error: Optional[str] = None, *, failed: bool = False,
+    error: Optional[str] = None, *, failed: bool = False, compression_exhausted: bool = False,
 ) -> dict[str, Any]:
     """Typed incomplete-turn result (``partial`` unless ``failed``); ``error`` defaults to
-    ``final_response``."""
-    return {
+    ``final_response``. ``compression_exhausted`` carries the #98722 typed bit the gateway
+    consumes to reset/move future input to a clean session (see run_turn.py)."""
+    result = {
         "final_response": final_response,
         "messages": messages,
         "api_calls": api_call_count,
@@ -184,6 +184,9 @@ def partial_result(
         ("failed" if failed else "partial"): True,
         "error": final_response if error is None else error,
     }
+    if compression_exhausted:
+        result["compression_exhausted"] = True
+    return result
 
 
 @dataclass
@@ -229,17 +232,22 @@ class _Trunc(TruncationVerdict):
     def end_turn(
         self, final_response: str, error: Optional[str] = None, *,
         result_messages: Optional[list[dict[str, Any]]] = None, cleanup: bool = True,
-        failed: bool = False, failure: tuple[str, bool] = ("truncated", True),
+        failed: bool = False, compression_exhausted: bool = False,
+        failure: tuple[str, bool] = ("truncated", True),
     ) -> TruncationVerdict:
-        """Persist and end the turn as partial (or ``failed``). ``failure`` is the
-        ``(failure_reason, retryable)`` verdict for the UI descriptor."""
+        """Persist and end the turn as partial (or ``failed``).
+
+        ``compression_exhausted`` forwards the #98722 typed bit so the gateway can
+        move future input off a bloated session (run_turn.py consumes it). ``failure`` is
+        the ``(failure_reason, retryable)`` verdict for the UI descriptor.
+        """
         agent = self.agent
         if cleanup:
             agent._cleanup_task_resources(self.effective_task_id)
         agent._persist_session(self.messages, self.conversation_history)
         return self.done("return", stamp_failure(partial_result(
             self.messages if result_messages is None else result_messages, self.api_call_count,
-            final_response, error, failed=failed,
+            final_response, error, failed=failed, compression_exhausted=compression_exhausted,
         ), *failure))
 
     @property
@@ -474,7 +482,24 @@ def recover_from_truncation(
     )
     if getattr(response, "_runaway_repetition", False):
         # The streaming call cut a live repetition loop: a continuation would only re-enter it,
-        # whatever the partial or its tool calls look like.
+        # whatever the partial or its tool calls look like. A loop is a SAMPLING degeneracy, not
+        # a property of the prompt, so a fresh attempt (new sampling) usually does not loop —
+        # retry a few times before giving up. The looped partial is deliberately NOT appended to
+        # messages (replaying it re-seeds the loop on the next request, #112764); the outer loop
+        # re-issues the call against the same messages via restart_with_rebuilt_messages.
+        # length_continue_retries is a persistent _LoopState field, so the fresh retry is bounded
+        # to three; a model that loops on every attempt still ends the turn with the clear error
+        # instead of churning through the nested api/stream/continuation retry loops.
+        if st.length_continue_retries < 3:
+            st.length_continue_retries += 1
+            agent._vprint(
+                f"{agent.log_prefix}🔁 Repetition loop cut — retrying with fresh sampling "
+                f"({st.length_continue_retries}/3)...",
+                force=True, diagnostic=True,
+            )
+            _retry.primary_recovery_attempted = False
+            _retry.restart_with_rebuilt_messages = True
+            return st.done("break")
         line, user_response, error = _REPETITION_STREAM_CUT
         agent._vprint(f"{agent.log_prefix}{line}", force=True, diagnostic=True)
         return st.end_turn(user_response, error)
@@ -514,12 +539,14 @@ def recover_from_truncation(
         # Prior tool batches can leave a tool-result tail; this path never reaches
         # finalize_turn (same as the truncated-tool-call terminal above).
         close_interrupted_tool_sequence(st.messages, _CONTEXT_OVERFLOW_PARTIAL_FINAL)
-        # No compression ran, so nothing proves the session cannot shrink: keep it
-        # (no ``compression_exhausted``); the next turn's preflight compacts it.
+        # Carry the #98722 typed exhaustion bit so the gateway resets/moves future
+        # input to a clean session instead of leaving this bloated one authoritative
+        # for the next turn.
         return st.end_turn(
             _CONTEXT_OVERFLOW_PARTIAL_FINAL,
             error=_CONTEXT_OVERFLOW_PARTIAL_FINAL,
             failed=True,
+            compression_exhausted=True,
             failure=("context_overflow", False),
         )
 
@@ -743,15 +770,12 @@ def handle_content_policy_refusal(
     messages: list[dict[str, Any]], api_messages: Any, api_kwargs: Any, active_system_prompt: Any,
     conversation_history: Any, api_call_count: int, effective_task_id: Any, turn_id: Any,
     api_request_id: Any, api_start_time: float, retry_count: int, max_retries: int,
-    current_turn_user_idx: Any = None, route_attempts: Optional[RouteAttemptTally] = None,
+    current_turn_user_idx: Any = None,
 ) -> RefusalVerdict:
     """HTTP-200 refusal (``finish_reason`` ``content_filter`` / ``guardrail_intervened``).
     Deterministic for the unchanged prompt — never retried: one configured-fallback try,
     else surface the refusal (explanation may live only in the reasoning channel)."""
     from agent.conversation_loop import _arm_fallback_restart, _content_policy_blocked_result
-
-    # The refused request is a failed request on this route, counted before any fallback moves on.
-    failed_on_route = count_failed_route_attempt(agent, route_attempts)
 
     _refusal_result = normalize_response_for_agent(agent, response)
     _refusal_text = (getattr(_refusal_result, "content", None) or "").strip()
@@ -828,10 +852,10 @@ def handle_content_policy_refusal(
     # even after the owner cleans the durable transcript (#149708 review). Build it from the real
     # turn boundary, and carry the refused run's durable boundary row so the owner drops the exact turn.
     from agent.turn_context import history_before_current_turn, refused_turn_boundary_row_id
-    clean_history = history_before_current_turn(messages, current_turn_user_idx, conversation_history, agent=agent)
-    _boundary_row_id = refused_turn_boundary_row_id(messages, current_turn_user_idx, agent=agent)
+    clean_history = history_before_current_turn(messages, current_turn_user_idx, conversation_history)
+    _boundary_row_id = refused_turn_boundary_row_id(messages, current_turn_user_idx)
     return RefusalVerdict("return", _content_policy_blocked_result(
         clean_history, api_call_count, final_response=_refusal_response,
         error_detail=_refusal_text or "model declined (content_filter)",
         boundary_row_id=_boundary_row_id,
-    ) | {"failure_attempts": failed_on_route}, active_system_prompt)
+    ), active_system_prompt)
